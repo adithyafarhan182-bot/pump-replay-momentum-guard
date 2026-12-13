@@ -9,41 +9,47 @@
 // seen and protected with a max_slippage_bps bound.
 //
 // Strategy (paper money only, deterministic, no clock / no randomness):
-// two selective sleeves plus a guardrail pacer. (1) "Survivor" coins:
-// curves that are already thousands of slots old, still liquid, with a
-// quiet recent window (modest buy volume, buy-dominated, gently rising)
-// — young parabolic coins mostly dump on late buyers, old quiet ones
-// bleed far less. (2) Strict young momentum: high buy share, many
-// distinct buyers, strong but not vertical momentum, smaller ticket.
-// (3) A pacer that buys tiny 0.02 SOL tickets on liquid active coins
-// only when the distinct-coin count falls behind the pace needed for
-// the 20-coin round-trip guardrail in a 6-hour window, and sells them
-// shortly after; their expected cost is a fraction of a cent of SOL.
-// Exits are mechanical: take-profit, stop-loss, a trailing give-back
-// rule once a trade has run, a time stop, and a liquidity-collapse
-// exit. Fees are ~1.25% per side, so the bot trades rarely, sizes
-// modestly, and lets winners pay for the round trips.
+// two very selective sleeves plus a guardrail pacer, tuned on the dev
+// window by measuring each change (the first, looser version lost
+// 0.27 SOL on dev: fees are ~1.25% per side, so marginal trades are
+// a slow bleed and only overwhelming flow pays for its round trip).
+// (1) "Survivor" coins: curves already thousands of slots old, still
+// liquid (8+ SOL real reserves), buy-dominated recent window with a
+// gentle rise. (2) Strict young momentum: buy share >= 92%, 15+
+// distinct buyers, strong but not vertical momentum. (3) A pacer
+// that buys minimum-size 0.011 SOL tickets only when the distinct-
+// coin count falls behind the pace the 20-coin round-trip guardrail
+// needs, choosing the fresh coin with the most buy-dominated, rising
+// flow rather than merely the most liquid one, and sells ~60 slots
+// later. Exits are mechanical and comparatively quick: take-profit
+// +18%, stop-loss -12%, a trailing give-back once a trade has run
+// +14%, a ~8-minute time stop, and a liquidity-collapse exit. Sell
+// orders carry an 8% slippage bound so a collapsing curve fails the
+// order instead of dumping into the crash; the exit retries next
+// batch. Tickets are equal 0.15 SOL on both sleeves: neither sleeve
+// showed an edge strong enough to justify concentrating size.
 
 const SOL = 1_000_000_000n;
 
 // ---- tunables -------------------------------------------------------------
 const MAX_POSITIONS = 5; // hello caps.max_open_positions (also read live)
-const MIN_TICKET_SOL = 0.03; // below this the tx fee eats the trade
+const MIN_TICKET_SOL = 0.011; // just above the 0.01 guardrail minimum
 const WINDOW_SLOTS = 250; // recent-flow window (~100 seconds)
-const TAKE_PROFIT = 0.32;
-const STOP_LOSS = -0.14;
-const TRAIL_ARM = 0.20; // trailing exit arms after +20%
-const TRAIL_GIVEBACK = 0.12;
-const MAX_HOLD_SLOTS = 1800; // ~12 minutes
+const TAKE_PROFIT = 0.18;
+const STOP_LOSS = -0.12;
+const TRAIL_ARM = 0.14; // trailing exit arms after +14%
+const TRAIL_GIVEBACK = 0.08;
+const MAX_HOLD_SLOTS = 1200; // ~8 minutes
 const STALE_SLOTS = 600; // no trade for this long while held: leave
 const BUY_SLIPPAGE_BPS = 700;
-const SELL_SLIPPAGE_BPS = 1500;
-// Guardrail pacer: 20+ round trips of >=0.01 SOL in the final 6h
-// (~54000 slots). Aim for 24 distinct coins, one per ~2000 slots.
-const PACER_TARGET_COINS = 24;
-const PACER_SLOTS_PER_COIN = 2000;
-const FILLER_SOL = 0.02;
-const FILLER_HOLD_SLOTS = 150;
+const SELL_SLIPPAGE_BPS = 800;
+// Guardrail pacer: 20+ round trips of >=0.01 SOL in the final 6h.
+// Aim for 28 distinct coins (buffer for failed/rejected fills), one
+// per ~1500 slots, so the pace is met well inside the window.
+const PACER_TARGET_COINS = 28;
+const PACER_SLOTS_PER_COIN = 1500;
+const FILLER_SOL = 0.011;
+const FILLER_HOLD_SLOTS = 60;
 
 interface Sleeve {
   name: string;
@@ -65,18 +71,19 @@ interface Sleeve {
 
 const SLEEVES: Sleeve[] = [
   {
-    // Old, quiet, still-liquid survivors.
-    name: 'survivor', ticketSol: 0.26, realLo: 4, realHi: 48,
+    // Old, quiet, still-liquid survivors, buy-dominated and rising.
+    name: 'survivor', ticketSol: 0.15, realLo: 8, realHi: 48,
     minTrades: 28, ageLo: 3500, ageHi: 60000, buyLo: 0.25, buyHi: 4.5,
-    minShare: 0.55, minBuyers: 3, maxBuyers: 999, momLo: -0.06,
-    momHi: 0.32, maxFromFirst: 14,
+    minShare: 0.70, minBuyers: 6, maxBuyers: 999, momLo: 0.0,
+    momHi: 0.20, maxFromFirst: 14,
   },
   {
-    // Young but only on overwhelming, broad-based buy flow.
-    name: 'momentum', ticketSol: 0.11, realLo: 7, realHi: 50,
-    minTrades: 16, ageLo: 30, ageHi: 3500, buyLo: 2.4, buyHi: 999,
-    minShare: 0.86, minBuyers: 11, maxBuyers: 999, momLo: 0.10,
-    momHi: 0.65, maxFromFirst: 4.5,
+    // Young but only on overwhelming, broad-based buy flow: loosening
+    // any of share/buyers/momentum turned this sleeve negative on dev.
+    name: 'momentum', ticketSol: 0.15, realLo: 7, realHi: 50,
+    minTrades: 16, ageLo: 30, ageHi: 3500, buyLo: 3.5, buyHi: 999,
+    minShare: 0.92, minBuyers: 15, maxBuyers: 999, momLo: 0.15,
+    momHi: 0.45, maxFromFirst: 4.5,
   },
 ];
 
@@ -357,7 +364,10 @@ function entryOrders(batch: any, already: number): any[] {
   }
 
   // Guardrail pacer: if distinct coins lag the pace a 6h window needs,
-  // add one tiny filler on the most liquid fresh coin we have not tried.
+  // add one minimum-size filler. Pick the fresh liquid coin whose
+  // recent flow is most buy-dominated and rising (share + momentum):
+  // on dev this bled far less than picking the merely most liquid
+  // coin, whose flow was often distribution into strength.
   const elapsed = firstSlot < 0 ? 0 : batch.slot - firstSlot;
   const paceDue = Math.min(
     PACER_TARGET_COINS,
@@ -370,12 +380,30 @@ function entryOrders(batch: any, already: number): any[] {
     budget > FILLER_SOL + 0.05
   ) {
     let best: Coin | null = null;
+    let bestScore = -Infinity;
     for (const mint of fresh) {
       const c = coins.get(mint);
       if (!c || c.complete || c.attempted || c.price <= 0) continue;
       if (holdings.has(mint) || pendingBuy.has(mint)) continue;
       if (c.realSol < 5 || c.realSol > 70 || c.trades < 15) continue;
-      if (!best || c.realSol > best.realSol) best = c;
+      let buy = 0;
+      let sell = 0;
+      let windowStartPrice = 0;
+      for (const t of c.ticks) {
+        if (t.slot < batch.slot - WINDOW_SLOTS) continue;
+        if (windowStartPrice === 0) windowStartPrice = t.price;
+        buy += t.buySol;
+        sell += t.sellSol;
+      }
+      if (windowStartPrice <= 0) continue;
+      const share = buy / Math.max(buy + sell, 1e-9);
+      const momentum = c.price / windowStartPrice - 1;
+      if (share < 0.5 || momentum < -0.05 || momentum > 0.4) continue;
+      const score = share + momentum;
+      if (score > bestScore) {
+        best = c;
+        bestScore = score;
+      }
     }
     if (best) {
       best.attempted = true;
